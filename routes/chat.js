@@ -1,21 +1,79 @@
-const express = require("express");
-const router = express.Router();
+const mongoose = require("mongoose");
 
-const {
-  sendMessage,
-  getChatHistory,
-  getChatMessages,
-  deleteChat,
-  toggleFavorite,
-} = require("../controllers/chatController");
+const chatSchema = new mongoose.Schema(
+  {
+    userId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+      index: true,
+    },
+    title: {
+      type: String,
+      default: "New Conversation",
+      maxlength: [100, "Title cannot exceed 100 characters"],
+    },
+    messages: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "Message",
+      },
+    ],
+    metadata: {
+      totalMessages: {
+        type: Number,
+        default: 0,
+      },
+      lastMessageAt: {
+        type: Date,
+        default: Date.now,
+      },
+      mood: {
+        type: String,
+        default: "neutral",
+      },
+      topics: [
+        {
+          type: String,
+        },
+      ],
+      isActive: {
+        type: Boolean,
+        default: true,
+      },
+      isFavorite: {
+        type: Boolean,
+        default: false,
+      },
+    },
+  },
+  {
+    timestamps: true,
+  }
+);
 
-const { protect, optionalAuth } = require("../middleware/auth");
+// Indexes for better query performance
+chatSchema.index({ userId: 1, createdAt: -1 });
+chatSchema.index({ "metadata.lastMessageAt": -1 });
+chatSchema.index({ userId: 1, "metadata.isFavorite": 1 });
 
-// ✅ Actual route definitions
-router.post("/send", protect, sendMessage); // For sending chat messages
-router.get("/history/:userId", protect, getChatHistory); // Chat history with a user
-router.get("/messages/:chatId", protect, getChatMessages); // Messages in a chat
-router.delete("/:chatId", protect, deleteChat); // Delete a chat
-router.post("/toggle-favorite/:chatId", protect, toggleFavorite); // Toggle favorite
+// Update chat metadata
+chatSchema.methods.updateMetadata = async function (messageData) {
+  this.metadata.totalMessages += 1;
+  this.metadata.lastMessageAt = new Date();
 
-module.exports = router;
+  if (messageData.mood) {
+    this.metadata.mood = messageData.mood;
+  }
+
+  if (messageData.topics && messageData.topics.length > 0) {
+    // Add unique topics
+    const existingTopics = this.metadata.topics || [];
+    const newTopics = messageData.topics.filter((topic) => !existingTopics.includes(topic));
+    this.metadata.topics = [...existingTopics, ...newTopics];
+  }
+
+  await this.save();
+};
+
+module.exports = mongoose.model("Chat", chatSchema);

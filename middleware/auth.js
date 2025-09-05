@@ -3,6 +3,8 @@ const User = require("../models/User")
 
 // Middleware to verify JWT token
 const authenticateToken = async (req, res, next) => {
+console.log("🔒 Middleware hit for:", req.method, req.originalUrl, "Token:", req.headers.authorization);
+
   try {
     const authHeader = req.headers.authorization
     const token = authHeader && authHeader.split(" ")[1] // Bearer TOKEN

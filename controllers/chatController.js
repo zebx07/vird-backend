@@ -1,141 +1,243 @@
-console.log("chatController loaded ✅")
-
-const Chat = require("../models/Chat")
-const Message = require("../models/Message")
-const User = require("../models/User")
-const { generateSpiritualResponse } = require("../utils/generateResponse")
+const Chat = require("../models/Chat");
+const Message = require("../models/Message");
+const User = require("../models/User");
+const islamicResponseGenerator = require("../utils/islamicResponseGenerator");
 
 // @desc    Send a message and get AI response
-// @route   POST /api/chat
+// @route   POST /api/chat/send
 // @access  Public (with optional auth)
 const sendMessage = async (req, res) => {
   try {
-    const { userId, message, mood, conversationHistory } = req.body
+    const { message, mood, conversationHistory } = req.body;
+    const userId = req.user?.id;
 
     // Validation
     if (!message || message.trim().length === 0) {
       return res.status(400).json({
         success: false,
         message: "Message content is required",
-      })
+      });
     }
 
     if (message.length > 5000) {
       return res.status(400).json({
         success: false,
         message: "Message too long (max 5000 characters)",
-      })
+      });
     }
 
-    let user = null
-    let chat = null
+    let user = null;
+    let chat = null;
 
-    // If user is authenticated, save to database
+    // If user is authenticated, handle database operations
     if (req.user) {
-      user = req.user
+      user = req.user;
 
       // Find or create active chat for user
       chat = await Chat.findOne({
         userId: user._id,
         "metadata.isActive": true,
-      }).sort({ "metadata.lastMessageAt": -1 })
+      }).sort({ "metadata.lastMessageAt": -1 });
 
       if (!chat) {
         chat = await Chat.create({
           userId: user._id,
-          title: message.substring(0, 50) + (message.length > 50 ? "..." : ""),
+          title: generateChatTitle(message),
           messages: [],
-        })
+        });
       }
     }
 
-    // Generate AI response
-    const startTime = Date.now()
-    const botReply = await generateSpiritualResponse(message, {
-      mood,
-      conversationHistory,
+    // Get recent conversation history from database if user is authenticated
+    let recentHistory = conversationHistory || [];
+    if (user && chat && recentHistory.length === 0) {
+      const recentMessages = await Message.find({ chatId: chat._id })
+        .sort({ timestamp: -1 })
+        .limit(6) // Get last 6 messages (3 exchanges)
+        .select('content isUser timestamp');
+
+      recentHistory = recentMessages.reverse().map(msg => ({
+        content: msg.content,
+        isUser: msg.isUser,
+        timestamp: msg.timestamp
+      }));
+    }
+
+    // Generate AI response with enhanced context
+    const startTime = Date.now();
+    const botReply = await islamicResponseGenerator.generateResponse(message, {
+      userId: userId,
+      conversationHistory: recentHistory,
+      mood: mood,
       userName: user?.name,
       userGender: user?.gender,
-    })
-    const responseTime = Date.now() - startTime
+    });
+    const responseTime = Date.now() - startTime;
 
     // Save messages to database if user is authenticated
     if (user && chat) {
-      // Save user message
-      const userMessage = await Message.create({
-        chatId: chat._id,
-        userId: user._id,
-        content: message.trim(),
-        isUser: true,
-        metadata: {
-          mood: mood || "neutral",
+      try {
+        // Save user message
+        const userMessage = await Message.create({
+          chatId: chat._id,
+          userId: user._id,
+          content: message.trim(),
+          isUser: true,
+          metadata: {
+            mood: mood || "neutral",
+            topics: extractTopics(message),
+            timestamp: new Date(),
+          },
+        });
+
+        // Save bot response
+        const botMessage = await Message.create({
+          chatId: chat._id,
+          userId: user._id,
+          content: botReply,
+          isUser: false,
+          metadata: {
+            mood: mood || "neutral",
+            responseTime,
+            topics: extractTopics(message),
+            timestamp: new Date(),
+          },
+        });
+
+        // Update chat with new messages
+        chat.messages.push(userMessage._id, botMessage._id);
+        await chat.updateMetadata({
+          mood,
           topics: extractTopics(message),
-        },
-      })
+        });
 
-      // Save bot response
-      const botMessage = await Message.create({
-        chatId: chat._id,
-        userId: user._id,
-        content: botReply,
-        isUser: false,
-        metadata: {
-          mood: mood || "neutral",
-          responseTime,
-          topics: extractTopics(message),
-        },
-      })
-
-      // Update chat with new messages
-      chat.messages.push(userMessage._id, botMessage._id)
-      await chat.updateMetadata({
-        mood,
-        topics: extractTopics(message),
-      })
-
-      // Update user stats
-      await user.updateStats("message")
-      await user.updateStats("message") // Count both user and bot messages
+        // Update user stats
+        await user.updateStats("message");
+        await user.updateStats("message"); // Count both user and bot messages
+      } catch (dbError) {
+        console.error("Database save error:", dbError);
+        // Continue with response even if DB save fails
+      }
     }
 
     res.json({
       success: true,
       data: {
         botReply,
-        messageId: chat ? chat._id : null,
+        messageId: chat?._id || null,
         responseTime,
         timestamp: new Date().toISOString(),
+        topics: extractTopics(message),
       },
-    })
-  } catch (error) {
-    console.error("Send message error:", error)
-    res.status(500).json({
-      success: false,
-      message: "Server error processing message",
-      error: process.env.NODE_ENV === "development" ? error.message : undefined,
-    })
-  }
-}
+    });
 
-// @desc    Get user's chat history
-// @route   GET /api/chat/:userId
-// @access  Private
+  } catch (error) {
+    console.error("Send message error:", error);
+
+    // Provide fallback response even on error
+    const fallbackResponse = `السلام عليكم
+
+I apologize, but I'm experiencing some technical difficulties. However, remember that Allah is always with you.
+
+"وَمَن يَتَوَكَّلْ عَلَى اللَّهِ فَهُوَ حَسْبُهُ"
+*"And whoever relies upon Allah - then He is sufficient for him"* (Quran 65:3)
+
+Please try again in a moment. May Allah ease your affairs. آمين`;
+
+    res.status(200).json({
+      success: true,
+      data: {
+        botReply: fallbackResponse,
+        messageId: null,
+        responseTime: 0,
+        timestamp: new Date().toISOString(),
+        isError: true,
+      },
+    });
+  }
+};
+
+// Helper function to generate chat title from first message
+const generateChatTitle = (message) => {
+  const cleanMessage = message.trim();
+  if (cleanMessage.length <= 50) {
+    return cleanMessage;
+  }
+
+  // Try to cut at word boundary
+  const truncated = cleanMessage.substring(0, 47);
+  const lastSpace = truncated.lastIndexOf(' ');
+
+  if (lastSpace > 20) {
+    return truncated.substring(0, lastSpace) + "...";
+  }
+
+  return truncated + "...";
+};
+
+// Enhanced topic extraction
+const extractTopics = (message) => {
+  const topicKeywords = {
+    // Spiritual topics
+    prayer: ["prayer", "salah", "salat", "pray", "praying", "namaz", "dua", "dhikr", "worship", "qibla", "wudu", "ablution"],
+    quran: ["quran", "quraan", "verse", "ayah", "surah", "recitation", "reading", "memorize", "tajweed", "tafsir"],
+    faith: ["faith", "iman", "belief", "believe", "islam", "muslim", "religion", "spiritual", "allah", "prophet"],
+    hadith: ["hadith", "sunnah", "prophet", "muhammad", "tradition", "saying"],
+
+    // Life topics
+    family: ["family", "parents", "mother", "father", "mom", "dad", "siblings", "children", "marriage", "spouse", "wife", "husband"],
+    work: ["work", "job", "career", "boss", "colleague", "office", "business", "money", "salary", "employment"],
+    health: ["sick", "illness", "disease", "pain", "doctor", "hospital", "medicine", "health", "treatment"],
+    relationships: ["friend", "friendship", "relationship", "love", "dating", "breakup", "conflict", "social"],
+    education: ["school", "university", "study", "exam", "student", "teacher", "learning", "grade", "knowledge"],
+
+    // Emotional topics
+    sadness: ["sad", "depressed", "down", "upset", "crying", "hurt", "pain", "heartbroken", "lonely", "grief"],
+    anxiety: ["anxious", "worried", "stress", "fear", "scared", "nervous", "panic", "overwhelmed", "tension"],
+    joy: ["happy", "joy", "excited", "blessed", "grateful", "thankful", "amazing", "wonderful", "celebration"],
+    anger: ["angry", "mad", "furious", "annoyed", "frustrated", "irritated", "rage", "upset"],
+
+    // Islamic practices
+    hajj: ["hajj", "pilgrimage", "mecca", "kaaba", "umrah", "pilgrimage"],
+    ramadan: ["ramadan", "fasting", "iftar", "suhur", "tarawih", "laylatul qadr"],
+    zakat: ["zakat", "charity", "sadaqah", "donation", "giving", "poor"],
+
+    // Serious topics requiring scholar guidance
+    religious_ruling: ["fatwa", "haram", "halal", "ruling", "permissible", "forbidden", "islamic law", "sharia", "fiqh"],
+    marriage_issues: ["divorce", "marriage contract", "nikah", "mahr", "dowry"],
+    financial: ["interest", "riba", "loan", "mortgage", "investment", "business partnership"],
+    inheritance: ["inheritance", "will", "estate", "legacy"],
+  };
+
+  const lowerMessage = message.toLowerCase();
+  const detectedTopics = [];
+
+  for (const [topic, keywords] of Object.entries(topicKeywords)) {
+    if (keywords.some((keyword) => lowerMessage.includes(keyword))) {
+      detectedTopics.push(topic);
+    }
+  }
+
+  return detectedTopics.length > 0 ? detectedTopics : ["general"];
+};
+
+// Rest of your existing functions remain the same...
 const getChatHistory = async (req, res) => {
   try {
-    const { userId } = req.params
-    const { page = 1, limit = 20, chatId } = req.query
+    const { userId } = req.params;
+    const { page = 1, limit = 20, chatId } = req.query;
 
     // Verify user access
     if (req.user.id !== userId) {
       return res.status(403).json({
         success: false,
         message: "Access denied",
-      })
+      });
     }
 
-    const query = { userId }
+    const query = { userId };
     if (chatId) {
-      query._id = chatId
+      query._id = chatId;
     }
 
     // Get chats with pagination
@@ -148,194 +250,141 @@ const getChatHistory = async (req, res) => {
       })
       .sort({ "metadata.lastMessageAt": -1 })
       .limit(limit * 1)
-      .skip((page - 1) * limit)
+      .skip((page - 1) * limit);
 
-    const totalChats = await Chat.countDocuments(query)
+    const totalChats = await Chat.countDocuments(query);
 
     res.json({
       success: true,
       data: {
         chats,
         pagination: {
-          currentPage: Number.parseInt(page),
+          currentPage: parseInt(page),
           totalPages: Math.ceil(totalChats / limit),
           totalChats,
           hasNext: page * limit < totalChats,
           hasPrev: page > 1,
         },
       },
-    })
+    });
   } catch (error) {
-    console.error("Get chat history error:", error)
+    console.error("Get chat history error:", error);
     res.status(500).json({
       success: false,
       message: "Server error getting chat history",
-    })
+    });
   }
-}
+};
 
-// @desc    Get specific chat messages
-// @route   GET /api/chat/:userId/:chatId/messages
-// @access  Private
 const getChatMessages = async (req, res) => {
   try {
-    const { userId, chatId } = req.params
-    const { page = 1, limit = 50 } = req.query
+    const { chatId } = req.params;
+    const { page = 1, limit = 50 } = req.query;
 
     // Verify user access
-    if (req.user.id !== userId) {
-      return res.status(403).json({
+    const chat = await Chat.findOne({ _id: chatId, userId: req.user.id });
+    if (!chat) {
+      return res.status(404).json({
         success: false,
-        message: "Access denied",
-      })
+        message: "Chat not found",
+      });
     }
 
     // Get messages with pagination
-    const messages = await Message.find({ chatId, userId })
+    const messages = await Message.find({ chatId, userId: req.user.id })
       .sort({ timestamp: 1 })
       .limit(limit * 1)
-      .skip((page - 1) * limit)
+      .skip((page - 1) * limit);
 
-    const totalMessages = await Message.countDocuments({ chatId, userId })
+    const totalMessages = await Message.countDocuments({ chatId, userId: req.user.id });
 
     res.json({
       success: true,
       data: {
         messages,
         pagination: {
-          currentPage: Number.parseInt(page),
+          currentPage: parseInt(page),
           totalPages: Math.ceil(totalMessages / limit),
           totalMessages,
           hasNext: page * limit < totalMessages,
           hasPrev: page > 1,
         },
       },
-    })
+    });
   } catch (error) {
-    console.error("Get chat messages error:", error)
+    console.error("Get chat messages error:", error);
     res.status(500).json({
       success: false,
       message: "Server error getting messages",
-    })
+    });
   }
-}
+};
 
-// @desc    Delete a chat
-// @route   DELETE /api/chat/:userId/:chatId
-// @access  Private
 const deleteChat = async (req, res) => {
   try {
-    const { userId, chatId } = req.params
+    const { chatId } = req.params;
 
     // Verify user access
-    if (req.user.id !== userId) {
-      return res.status(403).json({
+    const chat = await Chat.findOne({ _id: chatId, userId: req.user.id });
+    if (!chat) {
+      return res.status(404).json({
         success: false,
-        message: "Access denied",
-      })
+        message: "Chat not found",
+      });
     }
 
     // Delete chat and associated messages
-    await Message.deleteMany({ chatId, userId })
-    await Chat.findOneAndDelete({ _id: chatId, userId })
+    await Message.deleteMany({ chatId, userId: req.user.id });
+    await Chat.findOneAndDelete({ _id: chatId, userId: req.user.id });
 
     res.json({
       success: true,
       message: "Chat deleted successfully",
-    })
+    });
   } catch (error) {
-    console.error("Delete chat error:", error)
+    console.error("Delete chat error:", error);
     res.status(500).json({
       success: false,
       message: "Server error deleting chat",
-    })
+    });
   }
-}
+};
 
-// @desc    Toggle favorite message
-// @route   PUT /api/chat/message/:messageId/favorite
-// @access  Private
 const toggleFavorite = async (req, res) => {
   try {
-    const { messageId } = req.params
+    const { chatId } = req.params;
 
-    const message = await Message.findOne({
-      _id: messageId,
+    const chat = await Chat.findOne({
+      _id: chatId,
       userId: req.user.id,
-    })
+    });
 
-    if (!message) {
+    if (!chat) {
       return res.status(404).json({
         success: false,
-        message: "Message not found",
-      })
+        message: "Chat not found",
+      });
     }
 
-    message.metadata.isFavorite = !message.metadata.isFavorite
-    await message.save()
+    chat.metadata.isFavorite = !chat.metadata.isFavorite;
+    await chat.save();
 
     res.json({
       success: true,
-      message: `Message ${message.metadata.isFavorite ? "added to" : "removed from"} favorites`,
+      message: `Chat ${chat.metadata.isFavorite ? "added to" : "removed from"} favorites`,
       data: {
-        messageId: message._id,
-        isFavorite: message.metadata.isFavorite,
+        chatId: chat._id,
+        isFavorite: chat.metadata.isFavorite,
       },
-    })
+    });
   } catch (error) {
-    console.error("Toggle favorite error:", error)
+    console.error("Toggle favorite error:", error);
     res.status(500).json({
       success: false,
       message: "Server error updating favorite",
-    })
+    });
   }
-}
-
-// Helper function to extract topics from message (enhanced)
-const extractTopics = (message) => {
-  const topicKeywords = {
-    // Spiritual topics
-    prayer: ["prayer", "salah", "salat", "pray", "praying", "namaz", "dua", "dhikr", "worship"],
-    quran: ["quran", "quraan", "verse", "ayah", "surah", "recitation", "reading", "memorize"],
-    faith: ["faith", "iman", "belief", "believe", "islam", "muslim", "religion", "spiritual"],
-
-    // Life topics
-    family: ["family", "parents", "mother", "father", "mom", "dad", "siblings", "children", "marriage"],
-    work: ["work", "job", "career", "boss", "colleague", "office", "business", "money", "salary"],
-    health: ["sick", "illness", "disease", "pain", "doctor", "hospital", "medicine", "health"],
-    relationships: ["friend", "friendship", "relationship", "love", "dating", "breakup", "conflict"],
-    education: ["school", "university", "study", "exam", "student", "teacher", "learning", "grade"],
-
-    // Emotional topics
-    sadness: ["sad", "depressed", "down", "upset", "crying", "hurt", "pain", "heartbroken", "lonely"],
-    anxiety: ["anxious", "worried", "stress", "fear", "scared", "nervous", "panic", "overwhelmed"],
-    joy: ["happy", "joy", "excited", "blessed", "grateful", "thankful", "amazing", "wonderful"],
-    anger: ["angry", "mad", "furious", "annoyed", "frustrated", "irritated", "rage"],
-
-    // Random topics
-    weather: ["weather", "rain", "sun", "cold", "hot", "snow", "storm", "climate"],
-    food: ["food", "eat", "hungry", "cook", "recipe", "meal", "dinner", "lunch"],
-    technology: ["phone", "computer", "internet", "app", "technology", "digital", "online"],
-    travel: ["travel", "trip", "vacation", "journey", "visit", "country", "city", "place"],
-    hobbies: ["hobby", "sport", "game", "music", "art", "book", "movie", "read"],
-
-    // Serious religious matters (flagged for scholarly guidance)
-    religious_ruling: ["fatwa", "haram", "halal", "ruling", "permissible", "forbidden", "islamic law"],
-  }
-
-  const lowerMessage = message.toLowerCase()
-  const detectedTopics = []
-
-  for (const [topic, keywords] of Object.entries(topicKeywords)) {
-    if (keywords.some((keyword) => lowerMessage.includes(keyword))) {
-      detectedTopics.push(topic)
-    }
-  }
-
-  return detectedTopics.length > 0 ? detectedTopics : ["general"]
-}
-console.log("chatController loaded ✅")
-console.log("Exporting controller functions ✅")
+};
 
 module.exports = {
   sendMessage,
